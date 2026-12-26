@@ -1,13 +1,16 @@
 import * as T from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import {
+  FPS_CAP,
   Pipeline,
   addSky,
   fx,
   makeWater,
   seabedGeometry,
+  sunDir,
   surfaceMaterial,
 } from "./effects";
+import { Dust, Tracks, contactShadow } from "./ground";
 import { Palms, type Parts, WHEELS, carModel, numberTexture } from "./models";
 import "./style.css";
 const $ = (id: string) => document.getElementById(id)!;
@@ -474,7 +477,22 @@ function makeCar(paint: string, number: number) {
       if (name === "decal") m.material = decal;
     }
   };
-  add(carModel.body, body);
+  // Detailed and distant versions, swapped by distance in render().
+  const near: T.Object3D[] = [],
+    far: T.Object3D[] = [];
+  const both = (a: Parts, b: Parts, parent: T.Object3D) => {
+    for (const [parts, list] of [
+      [a, near],
+      [b, far],
+    ] as const) {
+      const level = new T.Group();
+      add(parts, level);
+      parent.add(level);
+      list.push(level);
+    }
+  };
+  both(carModel.body, carModel.bodyFar, body);
+  g.add(contactShadow());
   const wheels: T.Group[] = [],
     tires: T.Group[] = [];
   for (const z of [-WHEELS.z, WHEELS.z])
@@ -487,14 +505,36 @@ function makeCar(paint: string, number: number) {
       w.add(flip);
       flip.add(tire);
       g.add(w);
-      add(carModel.wheel, tire);
+      both(carModel.wheel, carModel.wheelFar, tire);
       wheels.push(w);
       tires.push(tire);
     }
   scene.add(g);
-  return { g, body, wheels, tires, brakeLight };
+  return { g, body, wheels, tires, brakeLight, near, far };
 }
+/** Sprung body: each value is an offset with its own velocity. */
+type Sway = {
+  roll: number;
+  rollV: number;
+  pitch: number;
+  pitchV: number;
+  heave: number;
+  heaveV: number;
+  speed: number; // last step's speed and height, to find accelerations
+  y: number;
+};
+const still = (): Sway => ({
+  roll: 0,
+  rollV: 0,
+  pitch: 0,
+  pitchV: 0,
+  heave: 0,
+  heaveV: 0,
+  speed: 0,
+  y: 0,
+});
 type Car = {
+  sway: Sway;
   name: string;
   color: string;
   model: ReturnType<typeof makeCar>;
@@ -512,6 +552,9 @@ type Car = {
   lane: number;
   skill: number;
   steer: number;
+  slip: number; // angle between where the nose points and where the car goes
+  drift: number; // -1 or 1 while drifting, otherwise 0
+  charge: number; // seconds spent in the current drift
 };
 const colors = [
     "#ff8a34",
@@ -531,6 +574,7 @@ const paints = [
   "#f2ede0",
 ];
 const cars: Car[] = names.map((name, i) => ({
+  sway: still(),
   name,
   color: colors[i],
   model: makeCar(paints[i], i + 1),
@@ -548,6 +592,9 @@ const cars: Car[] = names.map((name, i) => ({
   lane: ((i % 3) - 1) * 3.8,
   skill: 0.95 + i * 0.007,
   steer: 0,
+  slip: 0,
+  drift: 0,
+  charge: 0,
 }));
 const player = cars[0];
 let state: "title" | "countdown" | "race" | "finish" = "title",
@@ -582,6 +629,7 @@ function togglePause() {
   $("pause").hidden = !paused;
   audio.level(paused ? 0 : 0.045);
 }
+const chase = { yaw: 0, dist: 9, height: 3, side: 0 };
 function reset() {
   elapsed = 0;
   countdown = 3.7;
@@ -602,12 +650,16 @@ function reset() {
     c.lapStart = 0;
     c.laps = [];
     c.finish = null;
-    c.steer = 0;
+    c.steer = c.slip = c.drift = c.charge = 0;
     c.p.y += surfaceLift(u);
+    c.sway = still();
+    c.sway.y = c.p.y;
     c.model.g.position.copy(c.p);
     c.model.g.rotation.y = c.yaw;
   }
-  camera.position.copy(player.p).add(new T.Vector3(-8, 6, -10));
+  chase.yaw = player.yaw;
+  chase.dist = 9;
+  tracks.clear();
 }
 function start() {
   audio.init();
@@ -633,7 +685,7 @@ function recover(c: Car) {
   c.p.copy(location(u, c === player ? 0 : c.lane));
   const t = tangent(u);
   c.yaw = Math.atan2(t.x, t.z);
-  c.speed = 0;
+  c.speed = c.slip = c.drift = c.charge = 0;
   c.vel.set(0, 0, 0);
   c.u = u;
   if (c === player) notice("BACK ON TRACK");
@@ -724,67 +776,85 @@ const dustCount = 300,
   dustLife = new Float32Array(dustCount);
 dustPos.fill(-1000);
 dustGeo.setAttribute("position", new T.BufferAttribute(dustPos, 3));
-const puff = document.createElement("canvas");
-puff.width = puff.height = 64;
-const pc = puff.getContext("2d")!,
-  puffFade = pc.createRadialGradient(32, 32, 2, 32, 32, 32);
-puffFade.addColorStop(0, "#ffff");
-puffFade.addColorStop(1, "#fff0");
-pc.fillStyle = puffFade;
-pc.fillRect(0, 0, 64, 64);
-const dust = new T.Points(
-  dustGeo,
-  new T.PointsMaterial({
-    color: "#f0d4a3",
-    map: new T.CanvasTexture(puff),
-    size: 0.95,
-    transparent: true,
-    opacity: 0.48,
-    depthWrite: false,
-  }),
-);
-scene.add(dust);
-let dustHead = 0;
-function emitDust(c: Car) {
-  for (let j = 0; j < 2; j++) {
-    const i = dustHead++ % dustCount;
-    dustPos[i * 3] = c.p.x - Math.sin(c.yaw) * 1.5 + (rand() - 0.5) * 1.6;
-    dustPos[i * 3 + 1] = c.p.y + 0.2;
-    dustPos[i * 3 + 2] = c.p.z - Math.cos(c.yaw) * 1.5 + (rand() - 0.5) * 1.6;
-    dustLife[i] = 0.7 + rand() * 0.6;
-  }
-}
-const marks = new T.InstancedMesh(
-  new T.PlaneGeometry(0.2, 1.2),
-  new T.MeshBasicMaterial({
-    color: "#866b49",
-    transparent: true,
-    opacity: 0.22,
-    depthWrite: false,
-  }),
-  700,
-);
-marks.instanceMatrix.setUsage(T.DynamicDrawUsage);
-scene.add(marks);
-const dummy = new T.Object3D();
-for (let i = 0; i < 700; i++) {
-  dummy.position.set(0, -100, 0);
-  dummy.updateMatrix();
-  marks.setMatrixAt(i, dummy.matrix);
-}
-let markHead = 0;
-function mark(c: Car) {
-  for (const side of [-1, 1]) {
-    dummy.position.set(
-      c.p.x + Math.cos(c.yaw) * side * 0.8,
-      c.p.y + 0.02,
-      c.p.z - Math.sin(c.yaw) * side * 0.8,
-    );
-    dummy.rotation.set(-Math.PI / 2, 0, -c.yaw);
-    dummy.updateMatrix();
-    marks.setMatrixAt(markHead++ % 700, dummy.matrix);
-  }
-  marks.instanceMatrix.needsUpdate = true;
+const dust = new Dust(sunDir);
+const tracks = new Tracks(12000);
+tracks.mesh.renderOrder = 1;
+scene.add(tracks.mesh, dust.mesh);
+const spot = new T.Vector3(),
+  fling = new T.Vector3(),
+  across = new T.Vector3();
+/** Tracks, dust and flung sand from the four wheels. */
+function groundEffects(c: Car, dt: number, planks: boolean, braking: boolean) {
+  const nose = c.yaw + c.slip,
+    s = Math.sin(nose),
+    k = Math.cos(nose),
+    v = Math.abs(c.speed),
+    slide = clamp(Math.abs(c.slip) / 0.45, 0, 1),
+    mine = c === player ? 1 : 0.45;
+  across.set(k, 0, -s);
+  for (const end of [-1, 1])
+    for (const side of [-1, 1]) {
+      spot
+        .copy(c.p)
+        .addScaledVector(across, side * WHEELS.x)
+        .add(fling.set(s, 0, k).multiplyScalar(end * WHEELS.z));
+      spot.y += 0.006;
+      const press =
+        v < 0.5
+          ? 0
+          : planks
+            ? slide > 0.4
+              ? 0.55
+              : 0
+            : clamp(0.42 + slide * 0.58 + (braking ? 0.25 : 0), 0, 1);
+      // Front wheels only leave their own line when the car is sideways.
+      if (c === player || end < 0)
+        tracks.lay(
+          `${c.name}${end}${side}`,
+          spot,
+          across,
+          0.2 + slide * 0.1,
+          end > 0 ? press * (0.35 + 0.65 * slide) : press,
+        );
+      if (end > 0 || v < 4) continue;
+      const amount = (planks ? 0.12 : 1) * mine,
+        rate = amount * (v * 0.55 + slide * 62 + (braking ? 12 : 0));
+      if (Math.random() < rate * dt) {
+        fling
+          .copy(c.vel)
+          .multiplyScalar(0.28 - slide * 0.1)
+          .addScaledVector(
+            across,
+            Math.sign(c.slip) * -slide * 3.5 + (Math.random() - 0.5) * 2,
+          );
+        fling.y = 0.7 + Math.random() * (0.8 + slide * 1.3);
+        dust.emit(
+          spot,
+          fling,
+          0.75 + Math.random() * 0.5 + slide * 0.75,
+          0.26 + slide * 0.3,
+          0.7 + Math.random() * 0.5 + slide * 0.6,
+        );
+      }
+      if (Math.random() < amount * (v * 0.35 + slide * 75) * dt) {
+        fling
+          .copy(c.vel)
+          .multiplyScalar(0.45 + Math.random() * 0.2)
+          .addScaledVector(
+            across,
+            Math.sign(c.slip) * -slide * 4 + (Math.random() - 0.5) * 2.5,
+          );
+        fling.y = 1.6 + Math.random() * (1.5 + slide * 2.2);
+        dust.emit(
+          spot,
+          fling,
+          0.035 + Math.random() * 0.05,
+          0.95,
+          0.45 + Math.random() * 0.35,
+          true,
+        );
+      }
+    }
 }
 function aiInput(c: Car) {
   const look = clamp(7 + c.speed * 0.5, 9, 24),
@@ -824,6 +894,33 @@ function input() {
   };
 }
 let impactCooldown = 0;
+/** Weight transfer. The body leans out of bends, dives under braking, squats
+ *  under power and settles with a small bounce, while the wheels stay down. */
+function suspension(c: Car, turn: number, dt: number) {
+  const w = c.sway,
+    v = Math.abs(c.speed),
+    surge = clamp((c.speed - w.speed) / dt, -34, 34),
+    lift = clamp((c.p.y - w.y) / dt, -6, 6);
+  w.speed = c.speed;
+  w.y = c.p.y;
+  const roll = clamp(c.speed * turn * 0.0031 + c.slip * 0.05, -0.115, 0.115),
+    pitch = clamp(-surge * 0.0024, -0.05, 0.08);
+  // Soft springs, lightly damped, so each change overshoots once or twice.
+  w.rollV += ((roll - w.roll) * 62 - w.rollV * 5.2) * dt;
+  w.pitchV += ((pitch - w.pitch) * 78 - w.pitchV * 5.6) * dt;
+  const x = c.p.x * 0.9,
+    z = c.p.z * 0.9,
+    rough = Math.sin(x + Math.sin(z * 1.3)) * Math.sin(z * 1.1 - x * 0.4);
+  w.heaveV += (-w.heave * 120 - w.heaveV * 8 + (rough * v) / 9 - lift * 2) * dt;
+  w.rollV += Math.sin(x * 1.7 + z) * v * 0.0022 * dt * 10;
+  w.roll += w.rollV * dt;
+  w.pitch += w.pitchV * dt;
+  w.heave = clamp(w.heave + w.heaveV * dt, -0.07, 0.07);
+  const b = c.model.body,
+    pivot = 0.5; // tilt about the axles, not the ground
+  b.rotation.set(w.pitch, 0, w.roll);
+  b.position.set(Math.sin(w.roll) * pivot, w.heave, -Math.sin(w.pitch) * pivot);
+}
 function drive(c: Car, dt: number) {
   let inp =
     c !== player || autoTest || c.finish !== null ? aiInput(c) : input();
@@ -836,18 +933,45 @@ function drive(c: Car, dt: number) {
     inp.brake * (c.speed > 1 ? 30 : 10) -
     c.speed * (off ? 0.9 : 0.14);
   c.speed = clamp(c.speed + acc * dt, -8, off ? 25 : 42);
-  if (inp.drift && Math.abs(c.speed) > 8) c.speed *= 1 - dt * 0.12;
-  const turn =
-    clamp(Math.abs(c.speed) / 9, 0, 1) *
-    (1.65 - Math.min(Math.abs(c.speed), 42) * 0.017) *
-    (inp.drift ? 1.45 : 1);
-  c.yaw += c.steer * turn * Math.sign(c.speed) * dt;
+  // Drifting: hold Space while steering. c.yaw is the direction of travel and
+  // c.slip swings the nose into the bend. Steering in tightens the slide,
+  // steering out opens it, and letting go straightens up with a small kick.
+  if (!c.drift && inp.drift && Math.abs(inp.steer) > 0.2 && c.speed > 10) {
+    c.drift = Math.sign(inp.steer);
+    c.charge = 0;
+  }
+  if (c.drift && (!inp.drift || c.speed < 7)) {
+    if (c.charge > 0.5 && c.speed > 10)
+      c.speed = Math.min(
+        off ? 25 : 42,
+        c.speed + Math.min(5, 1.5 + c.charge * 2),
+      );
+    c.drift = 0;
+  }
+  let turn: number, slipTo: number;
+  if (c.drift) {
+    c.charge += dt;
+    c.speed -= c.speed * 0.07 * dt;
+    const into = c.steer * c.drift; // 1 steering in, -1 steering out
+    turn = c.drift * (0.92 + into * 0.8) * clamp(c.speed / 16, 0.6, 1);
+    slipTo = c.drift * (0.52 + into * 0.2);
+  } else {
+    if (inp.drift && c.speed > 1) c.speed = Math.max(0, c.speed - 14 * dt);
+    turn =
+      c.steer *
+      clamp(Math.abs(c.speed) / 9, 0, 1) *
+      (1.65 - Math.min(Math.abs(c.speed), 42) * 0.017) *
+      Math.sign(c.speed);
+    slipTo = c.steer * clamp(c.speed / 42, 0, 1) * 0.1;
+  }
+  c.slip = lerp(c.slip, slipTo, 1 - Math.exp(-(c.drift ? 6.5 : 5) * dt));
+  c.yaw += turn * dt;
   const desired = new T.Vector3(
     Math.sin(c.yaw) * c.speed,
     0,
     Math.cos(c.yaw) * c.speed,
   );
-  c.vel.lerp(desired, 1 - Math.exp(-(inp.drift ? 2.7 : hard ? 10 : 7) * dt));
+  c.vel.lerp(desired, 1 - Math.exp(-(c.drift ? 6 : hard ? 10 : 7) * dt));
   c.p.addScaledVector(c.vel, dt);
   const next = nearest(c.p);
   if (next.dist > 11.1) {
@@ -856,6 +980,7 @@ function drive(c: Car, dt: number) {
     );
     c.p.copy(next.p).addScaledVector(outward, 11.05);
     const vn = c.vel.dot(outward);
+    if (vn > 2) c.sway.rollV -= Math.sign(next.lane) * Math.min(0.5, vn * 0.05);
     if (vn > 0) c.vel.addScaledVector(outward, -vn * 1.25);
     c.speed *= 1 - Math.min(0.25, dt * 4);
     c.yaw += angle(Math.atan2(next.t.x, next.t.z) - c.yaw) * dt * 2;
@@ -901,34 +1026,19 @@ function drive(c: Car, dt: number) {
   }
   const m = c.model;
   m.g.position.copy(c.p);
-  m.g.rotation.y = c.yaw;
-  m.body.rotation.z = lerp(
-    m.body.rotation.z,
-    -c.steer * c.speed * 0.0025,
-    dt * 7,
-  );
-  m.body.rotation.x = lerp(
-    m.body.rotation.x,
-    -inp.throttle * 0.025 + inp.brake * 0.04,
-    dt * 6,
-  );
+  m.g.rotation.y = c.yaw + c.slip;
+  suspension(c, turn, dt);
   m.brakeLight.emissiveIntensity = lerp(
     m.brakeLight.emissiveIntensity,
     inp.brake ? 9 : 1.6,
     dt * 14,
   );
-  m.body.position.y = Math.sin(worldTime * 23) * Math.abs(c.speed) * 0.0007;
   for (let i = 0; i < 4; i++) {
-    m.wheels[i].rotation.y = i >= 2 ? c.steer * 0.4 : 0;
+    m.wheels[i].rotation.y =
+      i >= 2 ? clamp(c.steer * 0.4 - c.slip * 1.1, -0.55, 0.55) : 0;
     m.tires[i].rotation.x += (c.speed * dt) / WHEELS.r;
   }
-  if (Math.abs(c.speed) > 9 && !hard && rand() < 0.6) emitDust(c);
-  if (
-    Math.abs(c.speed) > 12 &&
-    (inp.drift || Math.abs(c.steer) > 0.6) &&
-    rand() < 0.4
-  )
-    mark(c);
+  groundEffects(c, dt, hard, inp.brake > 0 && c.speed > 6);
 }
 function rank() {
   return [...cars].sort((a, b) =>
@@ -1024,7 +1134,7 @@ function hud() {
   $("surface").textContent =
     player.u > 0.405 && player.u < 0.523
       ? "WOODEN BOARDWALK"
-      : keys.has("Space") && player.speed > 8
+      : player.drift
         ? "DRIFTING"
         : "BEACH SAND";
   drawMap();
@@ -1067,6 +1177,12 @@ function step(dt: number) {
           b.p.addScaledVector(n, -push);
           a.speed *= 0.994;
           b.speed *= 0.994;
+          for (const [hit, dir] of [
+            [a, 1],
+            [b, -1],
+          ] as const)
+            hit.sway.rollV +=
+              dir * 0.09 * (n.x * Math.cos(hit.yaw) - n.z * Math.sin(hit.yaw));
           a.vel.addScaledVector(n, 1);
           b.vel.addScaledVector(n, -1);
           if (i === 0 && impactCooldown <= 0) {
@@ -1076,34 +1192,27 @@ function step(dt: number) {
         }
       }
   }
-  for (let i = 0; i < dustCount; i++)
-    if (dustLife[i] > 0) {
-      dustLife[i] -= dt;
-      dustPos[i * 3 + 1] += dt * 0.8;
-      dustPos[i * 3] += dt * 0.5;
-      if (dustLife[i] <= 0) dustPos[i * 3 + 1] = -100;
-    }
-  dustGeo.attributes.position.needsUpdate = true;
+  dust.update(dt);
+  tracks.update(worldTime);
 }
 addSky(scene, renderer);
 const pipeline = new Pipeline(renderer, scene, camera, sun, [
   water,
-  dust,
-  marks,
+  dust.mesh,
+  tracks.mesh,
+  palms.group,
   ...cars.map((c) => c.model.g), // too far inland to matter in the reflection
 ]);
 const sunFocus = new T.Vector3();
 let last = performance.now(),
-  accumulator = 0,
   frame = 0;
 function render(now: number) {
+  // Frame cap, with a little slack for the display's own timing.
+  if (FPS_CAP && now - last < 1000 / FPS_CAP - 5) return;
   const dt = clamp((now - last) / 1000, 0, 0.1);
   last = now;
-  accumulator += dt;
-  while (accumulator >= 1 / 60) {
-    step(1 / 60);
-    accumulator -= 1 / 60;
-  }
+  const parts = Math.max(1, Math.ceil(dt * 60 - 0.01));
+  for (let i = 0; i < parts; i++) step(dt / parts);
   if (state === "title") {
     camera.position.set(77 + Math.sin(now * 0.00007) * 5, 14, 115);
     camera.lookAt(122, 1, 40);
@@ -1111,19 +1220,38 @@ function render(now: number) {
   } else {
     const speed = Math.abs(player.speed),
       forward = new T.Vector3(Math.sin(player.yaw), 0, Math.cos(player.yaw));
-    const target = player.p
-      .clone()
-      .addScaledVector(forward, -(8 + speed * 0.11))
-      .add(new T.Vector3(0, 4.3 + speed * 0.025, 0));
-    camera.position.lerp(target, 1 - Math.exp(-dt * 6));
-    const look = player.p.clone().addScaledVector(forward, 6 + speed * 0.11);
-    look.y += 1.2;
+    // Close chase camera. It sits on the direction of travel, so a drift shows
+    // the car's flank, and it moves in and down while sliding.
+    const slide = clamp(Math.abs(player.slip) / 0.5, 0, 1),
+      ease = (rate: number) => 1 - Math.exp(-dt * rate);
+    chase.yaw += angle(player.yaw - chase.yaw) * ease(7);
+    chase.dist = lerp(chase.dist, 5.9 + speed * 0.028 - slide * 1.5, ease(3.5));
+    chase.height = lerp(
+      chase.height,
+      2.55 + speed * 0.008 - slide * 0.55,
+      ease(3.5),
+    );
+    chase.side = lerp(chase.side, player.slip * 1.5, ease(4));
+    const back = new T.Vector3(Math.sin(chase.yaw), 0, Math.cos(chase.yaw));
+    camera.position
+      .copy(player.p)
+      .addScaledVector(back, -chase.dist)
+      .add(
+        new T.Vector3(back.z * -chase.side, chase.height, back.x * chase.side),
+      );
+    const look = player.p.clone().addScaledVector(back, 5);
+    look.y += 0.95;
     camera.lookAt(look);
-    camera.fov = lerp(camera.fov, 58 + speed * 0.22, dt * 3);
+    camera.fov = lerp(camera.fov, 60 + speed * 0.28, dt * 3);
     camera.updateProjectionMatrix();
     sunFocus.copy(player.p).addScaledVector(forward, 45);
   }
-  palms.update(camera);
+  palms.update(camera, sunFocus);
+  for (const c of cars) {
+    const close = c === player || c.p.distanceTo(camera.position) < 24;
+    c.model.near.forEach((o) => (o.visible = close));
+    c.model.far.forEach((o) => (o.visible = !close));
+  }
   pipeline.aimSun(sunFocus);
   flags.forEach((f, i) => (f.rotation.y = Math.sin(worldTime * 2 + i) * 0.22));
   birds.rotation.y = worldTime * 0.025;
@@ -1132,7 +1260,7 @@ function render(now: number) {
     hud();
     if (state === "finish") updateResults();
   }
-  audio.update(player.speed, keys.has("Space") && player.speed > 8);
+  audio.update(player.speed, player.drift !== 0);
   pipeline.render(worldTime, dt);
 }
 addEventListener("resize", () => {
@@ -1152,6 +1280,8 @@ if (
     pipeline,
     render,
     car: () => cars[1].p,
+    me: player,
+    player,
     hold: () => renderer.setAnimationLoop(null),
     start,
     step: (seconds: number) => {

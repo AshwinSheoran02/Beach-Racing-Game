@@ -13,7 +13,7 @@ export const WATER_Y = -1.1;
 export const LAND = { x0: -165, x1: 152, z: 150, slope: 0.14, top: -0.1 };
 const SHADOW_HALF = 85,
   SHADOW_RANGE = 440;
-export const sunDir = new T.Vector3(-90, 100, 80).normalize();
+export const sunDir = new T.Vector3(-66, 100, -72).normalize();
 const sunColor = new T.Color("#ffe6bd");
 
 // Shared by every shader. Setting a strength to 0 switches that effect off.
@@ -691,9 +691,15 @@ void main(){
   gl_FragColor=vec4(min(texture2D(tColor,vUv).rgb,vec3(40.))*(s.a/w),1.);
 }`;
 
+// Macs and phones run at a steady 30 fps and spend the spare power on picture
+// quality. Everything else runs as fast as the display allows.
+const agent = navigator.userAgent;
+export const PHONE = /iPhone|iPad|iPod|Android/i.test(agent);
+export const FPS_CAP = PHONE || /Macintosh|Mac OS X/i.test(agent) ? 30 : 0;
+
 export class Pipeline {
   adaptive = true;
-  private scale = Math.min(devicePixelRatio, 1.6);
+  private scale = Math.min(devicePixelRatio, PHONE ? 1.5 : 1.75);
   private main: T.WebGLRenderTarget;
   private half: T.WebGLRenderTarget;
   private mixed: T.WebGLRenderTarget;
@@ -702,7 +708,8 @@ export class Pipeline {
   private bloom = new UnrealBloomPass(new T.Vector2(4, 4), 0.32, 0.55, 1.35);
   private output = new OutputPass();
   private frames = 0;
-  private spent = 0;
+  private times: number[] = [];
+  private strikes = 0;
   private shared = {
     ...fx,
     tDepth: { value: null as T.Texture | null },
@@ -738,7 +745,7 @@ export class Pipeline {
     sun.color.copy(sunColor);
     sun.intensity = 4.1;
     sun.castShadow = true;
-    sun.shadow.mapSize.set(4096, 4096);
+    sun.shadow.mapSize.setScalar(PHONE ? 2048 : 4096);
     Object.assign(sun.shadow.camera, {
       left: -SHADOW_HALF,
       right: SHADOW_HALF,
@@ -869,15 +876,18 @@ export class Pipeline {
     this.output.render(r, this.main, this.mixed, 0, false);
     r.setRenderTarget(null);
   }
-  /** Lower the resolution a step when the machine cannot hold about 45 fps. */
+  /** Lower the resolution a step when the machine keeps missing its target.
+   *  Uses the median, so loading hitches do not cost picture quality. */
   private adapt(dt: number) {
-    if (!this.adaptive || document.hidden || dt >= 0.1) return;
-    this.spent += dt;
-    if (++this.frames < 90) return;
-    if (this.spent / this.frames > 1 / 45 && this.scale > 0.65) {
-      this.scale = Math.max(0.65, this.scale * 0.82);
-      this.resize();
-    }
-    this.frames = this.spent = 0;
+    if (!this.adaptive || document.hidden || ++this.frames < 60) return;
+    this.times.push(dt);
+    if (this.times.length < 60) return;
+    const median = this.times.sort((a, b) => a - b)[30];
+    this.times = [];
+    this.strikes = median > (FPS_CAP ? 1 / 26 : 1 / 48) ? this.strikes + 1 : 0;
+    if (this.strikes < 2 || this.scale <= 0.7) return;
+    this.strikes = 0;
+    this.scale = Math.max(0.7, this.scale * 0.85);
+    this.resize();
   }
 }

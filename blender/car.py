@@ -396,7 +396,12 @@ spare.data.transform(Matrix.Translation(V(0, .66 + LIFT, -2.17)) @ Matrix.Rotati
 if spare.data.vertices: pass
 car = join([car, spare], 'body')
 
-for o in (car, wheel):
+# Lighter copies for rivals further away.
+def lighter(o, ratio):
+    c = copy(o, o.name + '_far'); m = c.modifiers.new('d', 'DECIMATE'); m.ratio = ratio
+    return apply(c)
+far = [lighter(car, .17), lighter(wheel, .14)]
+for o in (car, wheel, *far):
     o.data.calc_loop_triangles(); print(o.name, len(o.data.loop_triangles), 'tris', [m.name for m in o.data.materials])
 bpy.context.preferences.filepaths.save_version = 0
 wheel.location = V(1.9, 0, 0)

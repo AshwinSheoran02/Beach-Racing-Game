@@ -41,6 +41,8 @@ const [car, trees] = await Promise.all([load("car.glb"), load("palms.glb")]);
 export const carModel = {
   body: car.get("body")!,
   wheel: car.get("wheel")!,
+  bodyFar: car.get("body_far")!,
+  wheelFar: car.get("wheel_far")!,
 };
 
 export function numberTexture(n: number) {
@@ -61,10 +63,12 @@ export function numberTexture(n: number) {
   return t;
 }
 
-/** All palms, drawn as instances: detailed near the camera, light far away. */
+/** Palms as instances: detailed near the camera, light further off, and
+ *  without shadows once they are beyond the shadow map. */
 export class Palms {
+  readonly group = new T.Group();
   private spots: { p: T.Vector3; m: T.Matrix4; kind: number }[] = [];
-  private sets: { near: T.InstancedMesh[]; far: T.InstancedMesh[] }[] = [];
+  private sets: T.InstancedMesh[][][] = [];
   add(x: number, z: number, scale: number) {
     const p = new T.Vector3(x, -0.1, z),
       turn = new T.Quaternion().setFromAxisAngle(
@@ -78,36 +82,41 @@ export class Palms {
     });
   }
   build(scene: T.Scene, material: (name: string) => T.Material) {
-    for (let k = 0; k < 3; k++) {
-      const make = (name: string) =>
-        [...trees.get(name)!].map(([m, g]) => {
-          const mesh = new T.InstancedMesh(
-            g,
-            material(m),
-            Math.max(1, this.spots.length),
-          );
-          mesh.castShadow = mesh.receiveShadow = true;
-          mesh.frustumCulled = false; // culled per tree in update
-          scene.add(mesh);
-          return mesh;
-        });
-      this.sets.push({ near: make(`palm${k}`), far: make(`palm${k}_far`) });
-    }
+    scene.add(this.group);
+    const cache = new Map<string, T.Material>(),
+      shared = (m: string) => {
+        if (!cache.has(m)) cache.set(m, material(m));
+        return cache.get(m)!;
+      };
+    const make = (name: string, shadow: boolean) =>
+      [...trees.get(name)!].map(([m, g]) => {
+        const mesh = new T.InstancedMesh(g, shared(m), this.spots.length);
+        mesh.castShadow = shadow;
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = false; // culled per tree in update
+        this.group.add(mesh);
+        return mesh;
+      });
+    for (let k = 0; k < 3; k++)
+      this.sets.push([
+        make(`palm${k}`, true),
+        make(`palm${k}_far`, true),
+        make(`palm${k}_far`, false),
+      ]);
   }
-  update(camera: T.Camera) {
-    const look = camera.getWorldDirection(new T.Vector3());
-    const n = this.sets.map(() => [0, 0]);
+  update(camera: T.Camera, sunFocus: T.Vector3) {
+    const look = camera.getWorldDirection(new T.Vector3()),
+      n = this.sets.map(() => [0, 0, 0]);
     for (const { p, m, kind } of this.spots) {
       const d = p.distanceTo(camera.position),
         ahead = p.clone().sub(camera.position).dot(look);
-      if (ahead < -30) continue; // still close enough behind to cast a shadow
-      const near = d < 42 ? 0 : 1,
-        i = n[kind][near]++;
-      for (const mesh of near ? this.sets[kind].far : this.sets[kind].near)
-        mesh.setMatrixAt(i, m);
+      if (ahead < -18) continue; // still close enough behind to cast a shadow
+      const level = d < 32 ? 0 : p.distanceTo(sunFocus) < 85 ? 1 : 2,
+        i = n[kind][level]++;
+      for (const mesh of this.sets[kind][level]) mesh.setMatrixAt(i, m);
     }
     this.sets.forEach((s, k) =>
-      [s.near, s.far].forEach((list, j) =>
+      s.forEach((list, j) =>
         list.forEach((mesh) => {
           mesh.count = n[k][j];
           mesh.visible = mesh.count > 0;

@@ -26,7 +26,7 @@ Open http://127.0.0.1:5173 in a desktop browser with WebGL 2 support.
 - **W / Up:** accelerate
 - **S / Down:** brake, then reverse
 - **A / D or Left / Right:** steer
-- **Space:** handbrake drift (brief taps work best)
+- **Space + steer:** drift. Steer into the bend to tighten the slide, away to widen it, let go to straighten with a small boost. Space alone is the handbrake
 - **R:** recover to the last validated section
 - **Escape:** pause / resume
 - **Sound button:** mute / unmute
@@ -52,7 +52,7 @@ All in `src/effects.ts`, generated in code with no image files.
 - **Emissive bloom:** headlights, brake lights, the start sign and the sun
 - **ACES filmic tone mapping:** applied last, on an HDR image
 
-Resolution drops automatically if the frame rate stays below about 45 fps. In development, open `/?test=1` and set, for example, `__race.fx.uCaustic.value = 0` in the console to compare with an effect off.
+Macs and phones are capped at a steady 30 fps so the spare power goes into picture quality; other machines are not capped. Resolution drops automatically only if a machine keeps missing its target. In development, open `/?test=1` and set, for example, `__race.fx.uCaustic.value = 0` in the console to compare with an effect off.
 
 ## Models
 
