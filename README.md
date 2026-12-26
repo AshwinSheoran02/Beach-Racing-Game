@@ -2,9 +2,9 @@
 
 ### Suncoast Sprint
 
-A complete desktop-browser tropical arcade racer made with Three.js, TypeScript and Vite. All scenery, cars, particles and sound are generated locally; no external art, fonts or audio services are required.
+A complete desktop-browser tropical arcade racer made with Three.js, TypeScript and Vite. Scenery, particles and sound are generated in code, and the cars and palms are original Blender models; no external art, fonts or audio services are required.
 
-link for the Game: https://beach-racing-game.vercel.app/ 
+link for the Game: https://beach-racing-game.vercel.app/
 
 ## Screenshots
 
@@ -36,6 +36,29 @@ Brake before the tight rocky turns, release the brake as you turn, then accelera
 ## Features
 
 One closed circuit, six cars, three laps, twelve ordered checkpoints, live standings, lap timing, minimap, countdown, restart, pause, finish results, chase camera, generated engine/ocean/skid/impact sounds, sand trails, animated sea, beach festival, palms, umbrellas, lifeguard stations, boats and an elevated boardwalk. Rivals use the same integration and collision model as the player, with individual lanes, corner braking and traffic avoidance. No teleporting or extreme rubber-banding.
+
+## Realistic effects
+
+All in `src/effects.ts`, generated in code with no image files.
+
+- **Procedural noise:** sand colour, clouds, foam, and the source of every texture
+- **Normal and roughness maps:** sand, wood, rock, leaf, cloth and painted surfaces, projected from three sides
+- **Ambient occlusion:** half resolution, computed from the depth buffer
+- **Soft directional shadows:** sharp at the point of contact, wider with distance
+- **Subsurface scattering:** palm leaves, umbrellas, flags and sails, using thickness read from the shadow map
+- **Planar reflection:** the scene is mirrored in the sea
+- **Water caustics:** on the sloping seabed, and flickering on hulls and buoys
+- **Fresnel rim light:** strongest on cars
+- **Emissive bloom:** headlights, brake lights, the start sign and the sun
+- **ACES filmic tone mapping:** applied last, on an HDR image
+
+Resolution drops automatically if the frame rate stays below about 45 fps. In development, open `/?test=1` and set, for example, `__race.fx.uCaustic.value = 0` in the console to compare with an effect off.
+
+## Models
+
+The lifted beach racer and the coconut palms are made in Blender. Editable files are `blender/car.blend` and `blender/palms.blend`. The game loads `public/models/car.glb` and `public/models/palms.glb`.
+
+To rebuild from the scripts: `pip install bpy scipy`, then `python3 blender/car.py` and `python3 blender/palm.py`. The shipped GLB files were then compressed with `npx @gltf-transform/cli meshopt in.glb out.glb`.
 
 ## Build
 

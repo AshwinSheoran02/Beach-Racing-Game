@@ -17,3 +17,7 @@ Inspected title, chase camera, shoreline, start arch, lap HUD, minimap and final
 Browser buttons drove timed throttle, brake, steering and drift inputs through the actual simulation. Full race completion used an AI driver for the player, with accelerated fixed-step simulation. This verifies complete race behavior but is not equivalent to a human usability study. Audio nodes and event triggers are implemented; subjective listening quality and performance on other laptops have not been benchmarked.
 
 Development only: open `/?test=1` to expose AUTO, time-advance, timed driving and recovery buttons plus a status record. These controls and the test API are gated by `import.meta.env.DEV` and are absent from production builds. Normal play never enables the player AI driver before the finish.
+
+## Realistic effects, December 26, 2026
+
+TypeScript check and production build pass. Each effect with a strength setting was rendered on and off from the same viewpoint, and the two images differed as intended. A simulated three-lap race finished with all six cars recording three laps. These checks used a software renderer, so they say nothing about frame rate on a real graphics card.

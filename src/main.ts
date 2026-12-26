@@ -1,5 +1,14 @@
 import * as T from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import {
+  Pipeline,
+  addSky,
+  fx,
+  makeWater,
+  seabedGeometry,
+  surfaceMaterial,
+} from "./effects";
+import { Palms, type Parts, WHEELS, carModel, numberTexture } from "./models";
 import "./style.css";
 const $ = (id: string) => document.getElementById(id)!;
 const clamp = T.MathUtils.clamp,
@@ -13,39 +22,18 @@ function rand() {
   return seed / 4294967296;
 }
 const scene = new T.Scene();
-scene.background = new T.Color("#8ed6e5");
-scene.fog = new T.Fog("#a9dce3", 190, 640);
 const renderer = new T.WebGLRenderer({
   canvas: $("game") as HTMLCanvasElement,
-  antialias: true,
+  antialias: false, // the pipeline renders with its own MSAA target
 });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 1.6));
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = T.PCFSoftShadowMap;
-renderer.outputColorSpace = T.SRGBColorSpace;
-renderer.toneMapping = T.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
 const camera = new T.PerspectiveCamera(60, innerWidth / innerHeight, 0.2, 1100);
-scene.add(new T.HemisphereLight(0xd2f4ff, 0xbca078, 2.2));
-const sun = new T.DirectionalLight(0xffefce, 2.6);
-sun.position.set(-90, 160, 80);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-Object.assign(sun.shadow.camera, {
-  left: -160,
-  right: 160,
-  top: 160,
-  bottom: -160,
-  near: 1,
-  far: 440,
-});
-sun.shadow.bias = -0.0006;
+scene.add(new T.HemisphereLight(0xe6f2ff, 0xe8cfa4, 0.6));
+const sun = new T.DirectionalLight();
 scene.add(sun);
 scene.add(sun.target);
 const mats = new Map<string, T.MeshStandardMaterial>();
 function mat(c: string) {
-  if (!mats.has(c))
-    mats.set(c, new T.MeshStandardMaterial({ color: c, roughness: 0.83 }));
+  if (!mats.has(c)) mats.set(c, surfaceMaterial(c));
   return mats.get(c)!;
 }
 const batches = new Map<string, T.BufferGeometry[]>();
@@ -127,6 +115,14 @@ const length = curve.getLength(),
 function height(u: number) {
   return u > 0.4 && u < 0.53 ? Math.sin(((u - 0.4) / 0.13) * Math.PI) * 2.7 : 0;
 }
+/** Height of the driving surface above the centre line: sand, or planks. */
+function surfaceLift(u: number) {
+  const planks = Math.min(
+    clamp((u - 0.4035) / 0.002, 0, 1),
+    clamp((0.5255 - u) / 0.002, 0, 1),
+  );
+  return 0.035 + 0.135 * planks;
+}
 function point(u: number) {
   u = wrap(u);
   const p = curve.getPointAt(u);
@@ -186,21 +182,12 @@ function ribbon(width: number, c: string, offset = 0) {
   m.receiveShadow = true;
   return m;
 }
-box("#edd39a", -15, -1.6, 0, 300, 3, 300);
-box("#c9bc8b", 143, -1.1, 0, 18, 1, 300);
-const water = mesh(
-  new T.PlaneGeometry(1400, 1400, 90, 90),
-  "#159fc0",
-  350,
-  -1.1,
-  0,
-);
-water.rotation.x = -Math.PI / 2;
-(water.material as T.MeshStandardMaterial).metalness = 0.25;
-(water.material as T.MeshStandardMaterial).roughness = 0.3;
-water.castShadow = false;
-ribbon(11, "#e8c886", 0.015);
-ribbon(9, "#d9b276", 0.035);
+box("#f3dcae", -6.5, -1.6, 0, 317, 3, 300);
+mesh(seabedGeometry(), "#f3dcae").castShadow = false;
+const water = makeWater();
+scene.add(water);
+ribbon(11, "#eed3a0", 0.015);
+ribbon(9, "#e4c08a", 0.035);
 // Interrupted edge ribbons provide an unmistakable racing route.
 for (let i = 0; i < 230; i++) {
   const u = i / 230,
@@ -222,33 +209,7 @@ for (let i = 0; i < 230; i++) {
     staticGroup(g);
   }
 }
-function palm(x: number, z: number, s = 1) {
-  const g = new T.Group();
-  g.position.set(x, 0, z);
-  g.scale.setScalar(s);
-  const trunk = mesh(
-    new T.CylinderGeometry(0.27, 0.52, 7, 7),
-    "#997047",
-    0,
-    3.5,
-    0,
-    g,
-  );
-  trunk.rotation.z = -0.12;
-  for (let i = 0; i < 7; i++) {
-    const a = (i * TAU) / 7;
-    const leaf = mesh(
-      new T.ConeGeometry(1.1, 5.9, 4),
-      "#31976b",
-      Math.sin(a) * 2,
-      6.9,
-      Math.cos(a) * 2,
-      g,
-    );
-    leaf.rotation.set(Math.cos(a) * 1.3, 0, -Math.sin(a) * 1.3);
-  }
-  staticGroup(g);
-}
+const palms = new Palms();
 function umbrella(x: number, z: number, c: string) {
   const g = new T.Group();
   box("#f2e5c1", x, 1.6, z, 0.12, 3.2, 0.12, g);
@@ -276,7 +237,7 @@ for (let i = 0; i < 100; i++) {
   const x = -145 + rand() * 287,
     z = -140 + rand() * 270;
   if (nearest(new T.Vector3(x, 0, z)).dist > 15)
-    palm(x, z, 0.7 + rand() * 0.65);
+    palms.add(x, z, 0.8 + rand() * 0.45);
 }
 for (let i = 0; i < 13; i++)
   umbrella(
@@ -437,10 +398,13 @@ sc.fillStyle = "#ffe3a0";
 sc.font = "900 64px Arial";
 sc.textAlign = "center";
 sc.fillText("SUNCOAST  /  SPRINT", 512, 85);
+const signTexture = new T.CanvasTexture(sign);
+signTexture.colorSpace = T.SRGBColorSpace;
 const sm = new T.Mesh(
   new T.PlaneGeometry(20, 2.5),
   new T.MeshBasicMaterial({
-    map: new T.CanvasTexture(sign),
+    map: signTexture,
+    color: new T.Color(2.2, 2.2, 2.2), // bright enough for the lettering to bloom
     side: T.DoubleSide,
   }),
 );
@@ -466,14 +430,7 @@ for (let j = 0; j < 2; j++)
     staticGroup(g);
   }
 bake();
-const foam: T.Mesh[] = [];
-for (let i = 0; i < 8; i++) {
-  const m = mesh(new T.PlaneGeometry(1, 680), "#e0f6e5", 164 + i * 8, -0.6, 0);
-  m.rotation.x = -Math.PI / 2;
-  m.castShadow = false;
-  (m.material as T.MeshStandardMaterial).transparent = true;
-  foam.push(m);
-}
+palms.build(scene, surfaceMaterial);
 const birds = new T.Group();
 for (let i = 0; i < 12; i++) {
   const b = box(
@@ -489,53 +446,53 @@ for (let i = 0; i < 12; i++) {
   b.rotation.z = 0.2;
 }
 scene.add(birds);
-function makeCar(color: string) {
+const CAR_PARTS: Record<string, string> = {
+  glass: "#17323d",
+  trim: "#2b2f33",
+  gap: "#0b0d0f",
+  head: "#fff4bb",
+  tail: "#f56254",
+  tyre: "#24272a",
+  rim: "#efe6d2",
+  chrome: "#c9ced2",
+  caliper: "#f2b632",
+  stripe: "#fff3d6",
+};
+function makeCar(paint: string, number: number) {
   const g = new T.Group(),
     body = new T.Group();
   g.add(body);
-  box("#243d45", 0, 0.48, 0, 1.9, 0.32, 3.8, body);
-  box(color, 0, 0.85, 0, 2, 0.6, 3.9, body);
-  box(color, 0, 1.04, 1.25, 1.85, 0.22, 1.4, body);
-  const cabin = box("#254e60", 0, 1.38, -0.25, 1.6, 0.65, 1.7, body);
-  cabin.rotation.x = -0.09;
-  box(color, 0, 1.75, -0.4, 1.64, 0.12, 1.3, body);
-  box("#fff1cc", 0, 1.15, 1.24, 0.24, 0.04, 1.5, body);
-  box("#fff1cc", 0, 1.82, -0.4, 0.24, 0.03, 1.2, body);
-  box("#193943", 0, 1.22, -1.8, 2.15, 0.12, 0.4, body);
-  for (const x of [-0.68, 0.68]) {
-    box("#fff4bb", x, 0.95, 1.97, 0.48, 0.21, 0.05, body);
-    box("#f56254", x, 0.91, -1.97, 0.5, 0.17, 0.05, body);
-  }
+  const brakeLight = surfaceMaterial(CAR_PARTS.tail),
+    decal = new T.MeshStandardMaterial({
+      map: numberTexture(number),
+      roughness: 0.35,
+    });
+  const add = (parts: Parts, parent: T.Object3D) => {
+    for (const [name, geo] of parts) {
+      const m = mesh(geo, CAR_PARTS[name] ?? paint, 0, 0, 0, parent);
+      if (name === "tail") m.material = brakeLight;
+      if (name === "decal") m.material = decal;
+    }
+  };
+  add(carModel.body, body);
   const wheels: T.Group[] = [],
-    tires: T.Mesh[] = [];
-  for (const z of [-1.22, 1.2])
-    for (const x of [-1, 1]) {
-      const w = new T.Group();
-      w.position.set(x, 0.5, z);
+    tires: T.Group[] = [];
+  for (const z of [-WHEELS.z, WHEELS.z])
+    for (const side of [-1, 1]) {
+      const w = new T.Group(),
+        tire = new T.Group(),
+        flip = new T.Group();
+      w.position.set(side * WHEELS.x, WHEELS.y, z);
+      flip.scale.x = side; // the Blender wheel faces +x
+      w.add(flip);
+      flip.add(tire);
       g.add(w);
-      const tire = mesh(
-        new T.CylinderGeometry(0.46, 0.46, 0.32, 12),
-        "#26353b",
-        0,
-        0,
-        0,
-        w,
-      );
-      tire.rotation.z = Math.PI / 2;
-      const hub = mesh(
-        new T.CylinderGeometry(0.25, 0.25, 0.34, 8),
-        "#e7e0c8",
-        0,
-        0,
-        0,
-        w,
-      );
-      hub.rotation.z = Math.PI / 2;
+      add(carModel.wheel, tire);
       wheels.push(w);
       tires.push(tire);
     }
   scene.add(g);
-  return { g, body, wheels, tires };
+  return { g, body, wheels, tires, brakeLight };
 }
 type Car = {
   name: string;
@@ -557,7 +514,7 @@ type Car = {
   steer: number;
 };
 const colors = [
-    "#f67f61",
+    "#ff8a34",
     "#6bbec2",
     "#f3cb5f",
     "#a58fce",
@@ -565,10 +522,18 @@ const colors = [
     "#e6e7cc",
   ],
   names = ["YOU", "MAYA", "KAI", "RIO", "NOVA", "FINN"];
+const paints = [
+  "#ff7414",
+  "#1fa79f",
+  "#f6c12b",
+  "#8a62c8",
+  "#2f80d2",
+  "#f2ede0",
+];
 const cars: Car[] = names.map((name, i) => ({
   name,
   color: colors[i],
-  model: makeCar(colors[i]),
+  model: makeCar(paints[i], i + 1),
   p: new T.Vector3(),
   yaw: 0,
   speed: 0,
@@ -638,6 +603,7 @@ function reset() {
     c.laps = [];
     c.finish = null;
     c.steer = 0;
+    c.p.y += surfaceLift(u);
     c.model.g.position.copy(c.p);
     c.model.g.rotation.y = c.yaw;
   }
@@ -758,11 +724,20 @@ const dustCount = 300,
   dustLife = new Float32Array(dustCount);
 dustPos.fill(-1000);
 dustGeo.setAttribute("position", new T.BufferAttribute(dustPos, 3));
+const puff = document.createElement("canvas");
+puff.width = puff.height = 64;
+const pc = puff.getContext("2d")!,
+  puffFade = pc.createRadialGradient(32, 32, 2, 32, 32, 32);
+puffFade.addColorStop(0, "#ffff");
+puffFade.addColorStop(1, "#fff0");
+pc.fillStyle = puffFade;
+pc.fillRect(0, 0, 64, 64);
 const dust = new T.Points(
   dustGeo,
   new T.PointsMaterial({
     color: "#f0d4a3",
-    size: 0.48,
+    map: new T.CanvasTexture(puff),
+    size: 0.95,
     transparent: true,
     opacity: 0.48,
     depthWrite: false,
@@ -802,7 +777,7 @@ function mark(c: Car) {
   for (const side of [-1, 1]) {
     dummy.position.set(
       c.p.x + Math.cos(c.yaw) * side * 0.8,
-      c.p.y + 0.065,
+      c.p.y + 0.02,
       c.p.z - Math.sin(c.yaw) * side * 0.8,
     );
     dummy.rotation.set(-Math.PI / 2, 0, -c.yaw);
@@ -889,7 +864,7 @@ function drive(c: Car, dt: number) {
       impactCooldown = 0.5;
     }
   }
-  c.p.y = height(next.u) + 0.09;
+  c.p.y = height(next.u) + surfaceLift(next.u);
   const du = angle((next.u - c.u) * TAU) / TAU;
   if (Math.abs(du) < 0.03) c.total += du;
   c.u = next.u;
@@ -937,10 +912,15 @@ function drive(c: Car, dt: number) {
     -inp.throttle * 0.025 + inp.brake * 0.04,
     dt * 6,
   );
+  m.brakeLight.emissiveIntensity = lerp(
+    m.brakeLight.emissiveIntensity,
+    inp.brake ? 9 : 1.6,
+    dt * 14,
+  );
   m.body.position.y = Math.sin(worldTime * 23) * Math.abs(c.speed) * 0.0007;
   for (let i = 0; i < 4; i++) {
     m.wheels[i].rotation.y = i >= 2 ? c.steer * 0.4 : 0;
-    m.tires[i].rotation.x += (c.speed * dt) / 0.46;
+    m.tires[i].rotation.x += (c.speed * dt) / WHEELS.r;
   }
   if (Math.abs(c.speed) > 9 && !hard && rand() < 0.6) emitDust(c);
   if (
@@ -1105,11 +1085,19 @@ function step(dt: number) {
     }
   dustGeo.attributes.position.needsUpdate = true;
 }
+addSky(scene, renderer);
+const pipeline = new Pipeline(renderer, scene, camera, sun, [
+  water,
+  dust,
+  marks,
+  ...cars.map((c) => c.model.g), // too far inland to matter in the reflection
+]);
+const sunFocus = new T.Vector3();
 let last = performance.now(),
   accumulator = 0,
   frame = 0;
 function render(now: number) {
-  const dt = Math.min((now - last) / 1000, 0.1);
+  const dt = clamp((now - last) / 1000, 0, 0.1);
   last = now;
   accumulator += dt;
   while (accumulator >= 1 / 60) {
@@ -1119,6 +1107,7 @@ function render(now: number) {
   if (state === "title") {
     camera.position.set(77 + Math.sin(now * 0.00007) * 5, 14, 115);
     camera.lookAt(122, 1, 40);
+    sunFocus.set(112, 0, 55);
   } else {
     const speed = Math.abs(player.speed),
       forward = new T.Vector3(Math.sin(player.yaw), 0, Math.cos(player.yaw));
@@ -1132,21 +1121,10 @@ function render(now: number) {
     camera.lookAt(look);
     camera.fov = lerp(camera.fov, 58 + speed * 0.22, dt * 3);
     camera.updateProjectionMatrix();
-    sun.position.copy(player.p).add(new T.Vector3(-90, 160, 80));
-    sun.target.position.copy(player.p);
+    sunFocus.copy(player.p).addScaledVector(forward, 45);
   }
-  const wa = water.geometry.attributes.position;
-  for (let i = 0; i < wa.count; i++)
-    wa.setZ(
-      i,
-      Math.sin(wa.getX(i) * 0.05 + worldTime * 0.9) * 0.17 +
-        Math.cos(wa.getY(i) * 0.045 + worldTime) * 0.12,
-    );
-  wa.needsUpdate = true;
-  foam.forEach((m, i) => {
-    m.position.x = 153 + wrap(i * 8 - worldTime * 1.4, 64);
-    m.scale.x = 0.7 + Math.sin(worldTime + i) * 0.25;
-  });
+  palms.update(camera);
+  pipeline.aimSun(sunFocus);
   flags.forEach((f, i) => (f.rotation.y = Math.sin(worldTime * 2 + i) * 0.22));
   birds.rotation.y = worldTime * 0.025;
   birds.position.x = Math.sin(worldTime * 0.05) * 50;
@@ -1155,14 +1133,13 @@ function render(now: number) {
     if (state === "finish") updateResults();
   }
   audio.update(player.speed, keys.has("Space") && player.speed > 8);
-  renderer.render(scene, camera);
+  pipeline.render(worldTime, dt);
 }
 addEventListener("resize", () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
+  pipeline.resize();
 });
-renderer.setSize(innerWidth, innerHeight);
 reset();
 renderer.setAnimationLoop(render);
 // Explicit test harness: only enabled with ?test=1, never active in normal play.
@@ -1171,6 +1148,11 @@ if (
   new URLSearchParams(window.location.search).has("test")
 )
   (window as any).__race = {
+    fx, // set any strength to 0 to compare with and without that effect
+    pipeline,
+    render,
+    car: () => cars[1].p,
+    hold: () => renderer.setAnimationLoop(null),
     start,
     step: (seconds: number) => {
       for (let i = 0; i < seconds * 60; i++) step(1 / 60);
