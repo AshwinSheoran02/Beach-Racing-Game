@@ -9,8 +9,126 @@ import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 // Everything is generated at load time. No image files are used.
 
 export const WATER_Y = -1.1;
-// Edges of the island: min x, max x, half depth in z.
-export const LAND = { x0: -165, x1: 152, z: 150, slope: 0.14, top: -0.1 };
+export const LAND = { slope: 0.14, top: -0.1 };
+// The coastline: bays, headlands and a spit, clear of the track and the huts.
+// The east side stays gentle because the beach props line up along it.
+const COAST = [
+  [151, -70],
+  [153, -20],
+  [150, 40],
+  [158, 88],
+  [181, 122],
+  [214, 150],
+  [226, 172],
+  [210, 180],
+  [172, 168],
+  [128, 152],
+  [78, 141],
+  [20, 136],
+  [-34, 139],
+  [-78, 150],
+  [-122, 143],
+  [-156, 116],
+  [-164, 82],
+  [-142, 50],
+  [-130, 26],
+  [-146, 2],
+  [-178, -14],
+  [-206, -48],
+  [-212, -92],
+  [-196, -134],
+  [-164, -163],
+  [-122, -168],
+  [-78, -148],
+  [-38, -122],
+  [0, -119],
+  [30, -140],
+  [66, -152],
+  [108, -146],
+  [142, -122],
+  [153, -98],
+];
+// Two islets offshore: centre x, z and radius.
+const ISLETS = [
+  [-222, 74, 17],
+  [22, 214, 12],
+];
+// Signed distance to the coast in metres, baked once: negative on land.
+const FIELD = { n: 320, x: -330, z: -320, size: 640 };
+const coastField = (() => {
+  const line = new T.CatmullRomCurve3(
+    COAST.map(([x, z]) => new T.Vector3(x, 0, z)),
+    true,
+    "centripetal",
+  ).getPoints(520);
+  const { n, x: x0, z: z0, size } = FIELD,
+    out = new Float32Array(n * n);
+  for (let j = 0; j < n; j++)
+    for (let i = 0; i < n; i++) {
+      const x = x0 + ((i + 0.5) * size) / n,
+        z = z0 + ((j + 0.5) * size) / n;
+      let best = 1e9,
+        inside = false;
+      for (let k = 0; k < line.length - 1; k++) {
+        const a = line[k],
+          b = line[k + 1],
+          ex = b.x - a.x,
+          ez = b.z - a.z,
+          t = Math.max(
+            0,
+            Math.min(
+              1,
+              ((x - a.x) * ex + (z - a.z) * ez) / (ex * ex + ez * ez || 1),
+            ),
+          ),
+          dx = x - a.x - ex * t,
+          dz = z - a.z - ez * t;
+        best = Math.min(best, dx * dx + dz * dz);
+        if (a.z > z !== b.z > z && x < (ex * (z - a.z)) / ez + a.x)
+          inside = !inside;
+      }
+      let d = Math.sqrt(best) * (inside ? -1 : 1);
+      for (const [ix, iz, r] of ISLETS) {
+        const a = Math.atan2(z - iz, x - ix);
+        d = Math.min(
+          d,
+          Math.hypot(x - ix, z - iz) -
+            r * (1 + 0.22 * Math.sin(a * 2 + ix) + 0.12 * Math.sin(a * 3 + iz)),
+        );
+      }
+      out[j * n + i] = d;
+    }
+  return out;
+})();
+/** Distance to the sea in metres at a point on the ground, negative inland. */
+export function coastDistance(x: number, z: number) {
+  const { n, x: x0, z: z0, size } = FIELD,
+    u = Math.max(0, Math.min(n - 1.001, ((x - x0) / size) * n - 0.5)),
+    v = Math.max(0, Math.min(n - 1.001, ((z - z0) / size) * n - 0.5)),
+    i = Math.floor(u),
+    j = Math.floor(v),
+    a = u - i,
+    b = v - j,
+    f = (q: number, w: number) => coastField[w * n + q];
+  return (
+    (f(i, j) * (1 - a) + f(i + 1, j) * a) * (1 - b) +
+    (f(i, j + 1) * (1 - a) + f(i + 1, j + 1) * a) * b
+  );
+}
+const coastTexture = (() => {
+  const half = new Uint16Array(coastField.length);
+  coastField.forEach((d, i) => (half[i] = T.DataUtils.toHalfFloat(d)));
+  const t = new T.DataTexture(
+    half,
+    FIELD.n,
+    FIELD.n,
+    T.RedFormat,
+    T.HalfFloatType,
+  );
+  t.magFilter = t.minFilter = T.LinearFilter;
+  t.needsUpdate = true;
+  return t;
+})();
 const SHADOW_HALF = 85,
   SHADOW_RANGE = 440;
 export const sunDir = new T.Vector3(-66, 100, -72).normalize();
@@ -19,6 +137,7 @@ const sunColor = new T.Color("#ffe6bd");
 // Shared by every shader. Setting a strength to 0 switches that effect off.
 export const fx = {
   uTime: { value: 0 },
+  uLand: { value: coastTexture as T.Texture },
   uNormal: { value: 1 },
   uRoughMap: { value: 1 },
   uNoise: { value: 1 },
@@ -47,10 +166,8 @@ float fxFbm(vec2 p){
 float fxIGN(vec2 p){ return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715)))); }
 `;
 const LANDGLSL = /* glsl */ `
-float landDist(vec2 p){
-  vec2 d=vec2(max(${LAND.x0.toFixed(1)}-p.x,p.x-${LAND.x1.toFixed(1)}),abs(p.y)-${LAND.z.toFixed(1)});
-  return length(max(d,0.))+min(max(d.x,d.y),0.);
-}
+uniform sampler2D uLand;
+float landDist(vec2 p){ return texture2D(uLand,(p-vec2(${FIELD.x.toFixed(1)},${FIELD.z.toFixed(1)}))/${FIELD.size.toFixed(1)}).r; }
 `;
 
 function hash(x: number, y: number, s: number) {
@@ -552,36 +669,50 @@ export function addSky(scene: T.Scene, renderer: T.WebGLRenderer) {
 }
 
 // ---------------------------------------------------------------- water ---
-/** Sloping sand around the island, so the shallows and caustics have a floor. */
-export function seabedGeometry() {
-  const out = [0, 1.5, 3, 5, 7, 9, 12, 16, 22, 30, 45, 70];
-  const line = (a: number, b: number, n: number) => [
-    ...out.map((d) => a - d).reverse(),
-    ...Array.from({ length: n - 1 }, (_, i) => a + ((b - a) * (i + 1)) / n),
-    ...out.map((d) => b + d),
-  ];
-  const xs = line(LAND.x0, LAND.x1, 40),
-    zs = line(-LAND.z, LAND.z, 40);
+/** The island itself: flat inland, rolling smoothly down to the sea floor. */
+export function islandGeometry() {
+  const nx = 190,
+    nz = 180,
+    x0 = -300,
+    z0 = -285,
+    w = 570,
+    h = 570,
+    height = (x: number, z: number) => {
+      const d = coastDistance(x, z);
+      if (d < -14) return LAND.top;
+      return Math.max(
+        -9,
+        LAND.top -
+          LAND.slope * 1.8 * Math.log(1 + Math.exp(Math.min(60, d / 1.8))),
+      );
+    };
   const v: number[] = [],
-    ix: number[] = [];
-  zs.forEach((z, j) =>
-    xs.forEach((x, i) => {
-      const dx = Math.max(LAND.x0 - x, x - LAND.x1, 0),
-        dz = Math.max(Math.abs(z) - LAND.z, 0),
-        d = Math.hypot(dx, dz);
-      const inside = x > LAND.x0 && x < LAND.x1 && Math.abs(z) < LAND.z;
-      v.push(x, inside ? LAND.top - 0.02 : LAND.top - d * LAND.slope, z);
-      if (i < xs.length - 1 && j < zs.length - 1) {
-        const a = j * xs.length + i,
-          b = a + xs.length;
+    m: number[] = [],
+    ix: number[] = [],
+    normal = new T.Vector3();
+  for (let j = 0; j <= nz; j++)
+    for (let i = 0; i <= nx; i++) {
+      const x = x0 + (w * i) / nx,
+        z = z0 + (h * j) / nz;
+      v.push(x, height(x, z), z);
+      normal
+        .set(
+          height(x - 1.5, z) - height(x + 1.5, z),
+          3,
+          height(x, z - 1.5) - height(x, z + 1.5),
+        )
+        .normalize();
+      m.push(normal.x, normal.y, normal.z);
+      if (i < nx && j < nz) {
+        const a = j * (nx + 1) + i,
+          b = a + nx + 1;
         ix.push(a, b, a + 1, a + 1, b, b + 1);
       }
-    }),
-  );
+    }
   const g = new T.BufferGeometry();
   g.setAttribute("position", new T.Float32BufferAttribute(v, 3));
+  g.setAttribute("normal", new T.Float32BufferAttribute(m, 3));
   g.setIndex(ix);
-  g.computeVertexNormals();
   return g;
 }
 const waterUniforms = {
@@ -643,12 +774,12 @@ void main(){
   float edge=smoothstep(.34,.04,depth)*smoothstep(0.,.03,depth);
   float foam=clamp(breaker*.8*lace+edge*(.35+.65*lace),0.,1.);
   c=mix(c,vec3(.95,.97,.93),foam);
-  c=mix(c,vec3(.42,.70,.88),smoothstep(300.,690.,dist)*.9); // hides the edge of the sea plane
+  c=mix(c,vec3(.42,.70,.88),smoothstep(300.,690.,dist)*.9*smoothstep(.75,.2,V.y)); // hides the edge of the sea plane
   gl_FragColor=vec4(c,max(alpha,foam)*smoothstep(0.,.03,depth));
 }`,
     }),
   );
-  m.position.set(350, WATER_Y, 0);
+  m.position.set(0, WATER_Y, 0);
   m.renderOrder = 1;
   return m;
 }

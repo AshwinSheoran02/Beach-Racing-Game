@@ -6,7 +6,8 @@ import {
   addSky,
   fx,
   makeWater,
-  seabedGeometry,
+  coastDistance,
+  islandGeometry,
   sunDir,
   surfaceMaterial,
 } from "./effects";
@@ -185,8 +186,7 @@ function ribbon(width: number, c: string, offset = 0) {
   m.receiveShadow = true;
   return m;
 }
-box("#f3dcae", -6.5, -1.6, 0, 317, 3, 300);
-mesh(seabedGeometry(), "#f3dcae").castShadow = false;
+mesh(islandGeometry(), "#f3dcae").castShadow = false;
 const water = makeWater();
 scene.add(water);
 ribbon(11, "#eed3a0", 0.015);
@@ -239,8 +239,10 @@ function hut(x: number, z: number, c: string) {
 for (let i = 0; i < 100; i++) {
   const x = -145 + rand() * 287,
     z = -140 + rand() * 270;
-  if (nearest(new T.Vector3(x, 0, z)).dist > 15)
-    palms.add(x, z, 0.8 + rand() * 0.45);
+  if (nearest(new T.Vector3(x, 0, z)).dist > 15) {
+    const size = 0.8 + rand() * 0.45;
+    if (coastDistance(x, z) < -4) palms.add(x, z, size);
+  }
 }
 for (let i = 0; i < 13; i++)
   umbrella(
@@ -434,19 +436,49 @@ for (let j = 0; j < 2; j++)
   }
 bake();
 palms.build(scene, surfaceMaterial);
-const birds = new T.Group();
+// Gulls: a small body with two flapping wings each.
+const birds = new T.Group(),
+  wings: { l: T.Object3D; r: T.Object3D; phase: number }[] = [];
 for (let i = 0; i < 12; i++) {
-  const b = box(
-    "#f5f1d9",
-    Math.sin(i * 2) * 60,
-    25 + rand() * 15,
-    Math.cos(i) * 80,
-    1.5,
-    0.08,
-    0.22,
-    birds,
-  );
-  b.rotation.z = 0.2;
+  const g = new T.Group(),
+    body = mesh(new T.SphereGeometry(0.2, 8, 6), "#f7f6f0", 0, 0, 0, g);
+  body.scale.set(0.8, 0.7, 2.6);
+  mesh(new T.ConeGeometry(0.07, 0.24, 6), "#f0a030", 0, 0, 0.6, g).rotation.x =
+    Math.PI / 2;
+  const wing = (side: number) => {
+    const w = new T.Group(),
+      s = new T.Shape(),
+      tip = new T.Shape();
+    s.moveTo(0, 0.24).lineTo(0.75, 0.32).lineTo(1.35, 0.02);
+    s.lineTo(1.3, -0.16).lineTo(0.7, -0.08).lineTo(0, -0.24);
+    tip.moveTo(1.35, 0.02).lineTo(1.75, -0.34).lineTo(1.3, -0.16);
+    for (const [shape, c] of [
+      [s, "#fbfaf5"],
+      [tip, "#3a3d42"],
+    ] as const) {
+      const m = mesh(new T.ShapeGeometry(shape), c, 0, 0, 0, w);
+      m.rotation.x = Math.PI / 2;
+      (m.material as T.MeshStandardMaterial).side = T.DoubleSide;
+    }
+    w.scale.x = side;
+    g.add(w);
+    return w;
+  };
+  wings.push({ l: wing(-1), r: wing(1), phase: rand() * TAU });
+  const a = (i / 12) * TAU + rand() * 0.4,
+    far = 45 + rand() * 60;
+  g.position.set(Math.sin(a) * far, 22 + rand() * 14, Math.cos(a) * far);
+  g.rotation.y = a + Math.PI / 2;
+  birds.add(g);
+}
+function flap() {
+  for (const w of wings) {
+    // A few beats, then a glide.
+    const beat = clamp(Math.sin(worldTime * 0.7 + w.phase) * 2 + 0.8, 0, 1),
+      lift = 0.16 + Math.sin(worldTime * 9 + w.phase * 5) * 0.55 * beat;
+    w.r.rotation.z = lift;
+    w.l.rotation.z = -lift;
+  }
 }
 scene.add(birds);
 const CAR_PARTS: Record<string, string> = {
@@ -553,6 +585,9 @@ type Car = {
   skill: number;
   steer: number;
   slip: number; // angle between where the nose points and where the car goes
+  slide: number; // the drifting part of that angle, and how fast it changes
+  slideV: number;
+  lean: number; // the small part from ordinary steering
   drift: number; // -1 or 1 while drifting, otherwise 0
   charge: number; // seconds spent in the current drift
 };
@@ -593,6 +628,9 @@ const cars: Car[] = names.map((name, i) => ({
   skill: 0.95 + i * 0.007,
   steer: 0,
   slip: 0,
+  slide: 0,
+  slideV: 0,
+  lean: 0,
   drift: 0,
   charge: 0,
 }));
@@ -651,6 +689,7 @@ function reset() {
     c.laps = [];
     c.finish = null;
     c.steer = c.slip = c.drift = c.charge = 0;
+    c.slide = c.slideV = c.lean = 0;
     c.p.y += surfaceLift(u);
     c.sway = still();
     c.sway.y = c.p.y;
@@ -686,6 +725,7 @@ function recover(c: Car) {
   const t = tangent(u);
   c.yaw = Math.atan2(t.x, t.z);
   c.speed = c.slip = c.drift = c.charge = 0;
+  c.slide = c.slideV = c.lean = 0;
   c.vel.set(0, 0, 0);
   c.u = u;
   if (c === player) notice("BACK ON TRACK");
@@ -894,6 +934,8 @@ function input() {
   };
 }
 let impactCooldown = 0;
+/** Development only: lets a trained network drive a car by name. */
+const brains = new Map<string, (c: Car) => ReturnType<typeof input>>();
 /** Weight transfer. The body leans out of bends, dives under braking, squats
  *  under power and settles with a small bounce, while the wheels stay down. */
 function suspension(c: Car, turn: number, dt: number) {
@@ -922,8 +964,12 @@ function suspension(c: Car, turn: number, dt: number) {
   b.position.set(Math.sin(w.roll) * pivot, w.heave, -Math.sin(w.pitch) * pivot);
 }
 function drive(c: Car, dt: number) {
-  let inp =
-    c !== player || autoTest || c.finish !== null ? aiInput(c) : input();
+  const brain = import.meta.env.DEV ? brains.get(c.name) : undefined;
+  let inp = brain
+    ? brain(c)
+    : c !== player || autoTest || c.finish !== null
+      ? aiInput(c)
+      : input();
   const n = nearest(c.p),
     hard = c.u > 0.405 && c.u < 0.523,
     off = n.dist > 9;
@@ -933,45 +979,69 @@ function drive(c: Car, dt: number) {
     inp.brake * (c.speed > 1 ? 30 : 10) -
     c.speed * (off ? 0.9 : 0.14);
   c.speed = clamp(c.speed + acc * dt, -8, off ? 25 : 42);
-  // Drifting: hold Space while steering. c.yaw is the direction of travel and
-  // c.slip swings the nose into the bend. Steering in tightens the slide,
-  // steering out opens it, and letting go straightens up with a small kick.
-  if (!c.drift && inp.drift && Math.abs(inp.steer) > 0.2 && c.speed > 10) {
+  // Drifting: hold Space while steering. The back steps out on a damped spring,
+  // so the slide takes a moment to build, holds, and settles again on its own.
+  // The slide angle also bends the car's path, which is what makes it turn
+  // tighter. Steer in to tighten, let the wheel go to hold the angle, steer the
+  // other way to swing the car across into a slide on the other side.
+  if (!c.drift && inp.drift && Math.abs(inp.steer) > 0.2 && c.speed > 12) {
     c.drift = Math.sign(inp.steer);
     c.charge = 0;
   }
-  if (c.drift && (!inp.drift || c.speed < 7)) {
-    if (c.charge > 0.5 && c.speed > 10)
+  if (c.drift && (!inp.drift || c.speed < 8)) {
+    if (c.charge > 0.6 && c.speed > 12)
       c.speed = Math.min(
         off ? 25 : 42,
-        c.speed + Math.min(5, 1.5 + c.charge * 2),
+        c.speed + Math.min(4, 1 + c.charge * 1.6),
       );
     c.drift = 0;
   }
-  let turn: number, slipTo: number;
+  const pace = Math.abs(c.speed),
+    grip =
+      c.steer *
+      clamp(pace / 9, 0, 1) *
+      (1.65 - Math.min(pace, 42) * 0.017) *
+      Math.sign(c.speed);
+  let aim = 0, // slide angle the spring pulls towards
+    stiff = 3.9,
+    damp = 0.82;
   if (c.drift) {
     c.charge += dt;
-    c.speed -= c.speed * 0.07 * dt;
-    const into = c.steer * c.drift; // 1 steering in, -1 steering out
-    turn = c.drift * (0.92 + into * 0.8) * clamp(c.speed / 16, 0.6, 1);
-    slipTo = c.drift * (0.52 + into * 0.2);
-  } else {
-    if (inp.drift && c.speed > 1) c.speed = Math.max(0, c.speed - 14 * dt);
-    turn =
-      c.steer *
-      clamp(Math.abs(c.speed) / 9, 0, 1) *
-      (1.65 - Math.min(Math.abs(c.speed), 42) * 0.017) *
-      Math.sign(c.speed);
-    slipTo = c.steer * clamp(c.speed / 42, 0, 1) * 0.1;
-  }
-  c.slip = lerp(c.slip, slipTo, 1 - Math.exp(-(c.drift ? 6.5 : 5) * dt));
+    let into = c.steer * c.drift; // 1 steering in, -1 steering out
+    if (into < -0.55 && c.charge > 0.4 && Math.abs(c.slide) < 0.36) {
+      c.drift = -c.drift;
+      c.charge = 0;
+      into = -into;
+    }
+    const ease = clamp(c.charge / 0.45, 0, 1);
+    aim = c.drift * (0.5 + into * 0.24) * ease * ease * (3 - 2 * ease);
+    stiff = 5.6;
+    damp = 0.88;
+  } else if (inp.drift && c.speed > 1 && Math.abs(inp.steer) <= 0.2)
+    c.speed = Math.max(0, c.speed - 14 * dt); // handbrake in a straight line
+  c.slideV +=
+    ((aim - c.slide) * stiff * stiff - c.slideV * 2 * damp * stiff) * dt;
+  c.slide += c.slideV * dt;
+  if (!c.drift && Math.abs(c.slide) < 0.002 && Math.abs(c.slideV) < 0.01)
+    c.slide = c.slideV = 0;
+  const sliding = clamp(Math.abs(c.slide) / 0.5, 0, 1);
+  c.speed -= c.speed * 0.42 * Math.abs(c.slide) * dt;
+  const turn =
+    grip * (1 - 0.45 * sliding) + c.slide * 1.95 * clamp(pace / 16, 0.6, 1);
+  c.lean +=
+    (c.steer * clamp(c.speed / 42, 0, 1) * 0.1 * (1 - sliding) - c.lean) *
+    (1 - Math.exp(-5 * dt));
+  c.slip = c.slide + c.lean;
   c.yaw += turn * dt;
   const desired = new T.Vector3(
     Math.sin(c.yaw) * c.speed,
     0,
     Math.cos(c.yaw) * c.speed,
   );
-  c.vel.lerp(desired, 1 - Math.exp(-(c.drift ? 6 : hard ? 10 : 7) * dt));
+  c.vel.lerp(
+    desired,
+    1 - Math.exp(-((hard ? 10 : 7) - 1.5 * sliding) * dt),
+  );
   c.p.addScaledVector(c.vel, dt);
   const next = nearest(c.p);
   if (next.dist > 11.1) {
@@ -1011,7 +1081,9 @@ function drive(c: Car, dt: number) {
         if (c === player) {
           audio.tone(720, 0.22);
           notice(
-            c.lap === 2 ? "FINAL LAP" : `LAP ${c.lap + 1} · ${format(lapTime)}`,
+            c.lap === 2
+              ? "FINAL LAP"
+              : `LAP ${c.lap === 3 ? 3 : c.lap + 1} · ${format(lapTime)}`,
           );
         }
       }
@@ -1134,7 +1206,7 @@ function hud() {
   $("surface").textContent =
     player.u > 0.405 && player.u < 0.523
       ? "WOODEN BOARDWALK"
-      : player.drift
+      : Math.abs(player.slide) > 0.2
         ? "DRIFTING"
         : "BEACH SAND";
   drawMap();
@@ -1254,7 +1326,8 @@ function render(now: number) {
   }
   pipeline.aimSun(sunFocus);
   flags.forEach((f, i) => (f.rotation.y = Math.sin(worldTime * 2 + i) * 0.22));
-  birds.rotation.y = worldTime * 0.025;
+  birds.rotation.y = worldTime * 0.045;
+  flap();
   birds.position.x = Math.sin(worldTime * 0.05) * 50;
   if (frame++ % 3 === 0) {
     hud();
@@ -1276,12 +1349,18 @@ if (
   new URLSearchParams(window.location.search).has("test")
 )
   (window as any).__race = {
+    scene, camera, sun, birds, flags, tracks, dust, location, tangent, point, trackLength: length, chase, water, notice,
     fx, // set any strength to 0 to compare with and without that effect
     pipeline,
     render,
     car: () => cars[1].p,
     me: player,
+    cars,
+    brains,
+    palms,
+    nearest,
     player,
+    clock: () => worldTime,
     hold: () => renderer.setAnimationLoop(null),
     start,
     step: (seconds: number) => {
